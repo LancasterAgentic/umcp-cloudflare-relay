@@ -394,6 +394,7 @@ describe("umcp-cloudflare-relay", () => {
         "cf-connecting-ip": "1.2.3.4",
         "x-umcp-extra": "internal",
         "x-forwarded-for": "5.6.7.8",
+        "x-forwarded-port": "443",
         "idempotency-key": "idem-123",
         accept: "application/json",
       },
@@ -410,6 +411,7 @@ describe("umcp-cloudflare-relay", () => {
     expect(seenHeaders.get("x-umcp-extra")).toBeNull();
     expect(seenHeaders.get("x-umcp-signature")).toBeNull();
     expect(seenHeaders.get("x-forwarded-for")).toBeNull();
+    expect(seenHeaders.get("x-forwarded-port")).toBeNull();
   });
 
   it("strips api_key_query from forwarded Link headers and blocks secret leakage in any response header", async () => {
@@ -474,6 +476,79 @@ describe("umcp-cloudflare-relay", () => {
     const resBasic = await proxy({ targetUrl: `https://${API_HOST}/v1/check` });
     expect(resBasic.headers.get("x-request-id")).toBeNull();
     expect(resBasic.headers.get("content-type")).toBe("text/plain");
+  });
+
+  it("scrubs echoed secrets from streaming text/JSON response bodies including across chunk boundaries", async () => {
+    // (a) api_key_query echoed inside a 200 JSON pagination body
+    expect((await pair({ authInject: { kind: "api_key_query", queryParam: "api_key" } })).status).toBe(200);
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response(
+          JSON.stringify({
+            items: [{ id: 1 }],
+            next: `https://${API_HOST}/v1/items?api_key=${API_KEY}&page=2`,
+          }),
+          { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
+        ),
+    );
+    const pageRes = await proxy({ targetUrl: `https://${API_HOST}/v1/items` });
+    expect(pageRes.status).toBe(200);
+    const pageJson = (await pageRes.json()) as { items: { id: number }[]; next: string };
+    expect(pageJson.items).toEqual([{ id: 1 }]);
+    expect(pageJson.next).toBe(`https://${API_HOST}/v1/items?api_key=[REDACTED]&page=2`);
+    expect(JSON.stringify(pageJson)).not.toContain(API_KEY);
+
+    // (b) API_KEY, percent-encoded, form-encoded, and Basic Base64 echoed inside 4xx/5xx error bodies
+    expect((await pair({ authInject: { kind: "basic", basicUsername: "admin", basicPasswordMode: "key_as_pass" } })).status).toBe(200);
+    const b64 = btoa(`admin:${API_KEY}`);
+    const pctUpper = encodeURIComponent(API_KEY);
+    const formEnc = new URLSearchParams([["k", API_KEY]]).toString().slice(2);
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response(
+          `upstream 401: raw=${API_KEY} pct=${pctUpper} form=${formEnc} basic=${b64} setup=4829-K7M2`,
+          { status: 401, headers: { "content-type": "text/plain" } },
+        ),
+    );
+    const errRes = await proxy({ targetUrl: `https://${API_HOST}/v1/fail` });
+    expect(errRes.status).toBe(401);
+    const errBody = await errRes.text();
+    expect(errBody).toBe("upstream 401: raw=[REDACTED] pct=[REDACTED] form=[REDACTED] basic=[REDACTED] setup=[REDACTED]");
+    expect(errBody).not.toContain(API_KEY);
+    expect(errBody).not.toContain(b64);
+    expect(errBody).not.toContain("4829-K7M2");
+
+    // (c) Secret split across multiple ReadableStream chunks + multi-byte UTF-8 split across chunks
+    fetchSpy.mockImplementationOnce(async () => {
+      const part1 = API_KEY.slice(0, 7);
+      const part2 = API_KEY.slice(7, 19);
+      const part3 = API_KEY.slice(19);
+      const rocketBytes = enc.encode("🚀"); // 4 UTF-8 bytes
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([...enc.encode(`prefix:${part1}`)]));
+          controller.enqueue(enc.encode(part2));
+          controller.enqueue(new Uint8Array([...enc.encode(`${part3}:`), ...rocketBytes.slice(0, 2)]));
+          controller.enqueue(new Uint8Array([...rocketBytes.slice(2), ...enc.encode(":done")]));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 500 }); // absent content-type -> still scrubbed
+    });
+    const splitRes = await proxy({ targetUrl: `https://${API_HOST}/v1/stream` });
+    expect(splitRes.status).toBe(500);
+    const splitText = await splitRes.text();
+    expect(splitText).toBe("prefix:[REDACTED]:🚀:done");
+    expect(splitText).not.toContain(API_KEY);
+
+    // (d) Binary content-type passes through untouched
+    const rawBin = new Uint8Array([0x00, 0xff, 0x10, 0x89, 0x50, 0x4e, 0x47]);
+    fetchSpy.mockImplementationOnce(
+      async () => new Response(rawBin, { status: 200, headers: { "content-type": "application/octet-stream" } }),
+    );
+    const binRes = await proxy({ targetUrl: `https://${API_HOST}/v1/file.bin` });
+    expect(binRes.status).toBe(200);
+    expect(new Uint8Array(await binRes.arrayBuffer())).toEqual(rawBin);
   });
 
   it("serializes concurrent bad setup attempts so lockout cannot be raced, and rejects unknown routes/methods", async () => {

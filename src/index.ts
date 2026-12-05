@@ -37,10 +37,8 @@ const QUERY_PARAM_RE = /^[A-Za-z0-9_.-]+$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const STRIP_HEADERS = new Set([
   "host", "cookie", "authorization", "cdn-loop", "connection", "keep-alive", "proxy-authorization",
-  "te", "trailer", "transfer-encoding", "upgrade", "content-length", "forwarded",
-  "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "true-client-ip",
+  "te", "trailer", "transfer-encoding", "upgrade", "content-length", "forwarded", "x-real-ip", "true-client-ip",
 ]);
-const FORBIDDEN_AUTH_HEADERS = new Set(["host", "cookie", "cdn-loop", "content-length", "transfer-encoding", "connection"]);
 const FORWARD_RES_HEADERS = new Set([
   "content-type", "cache-control", "etag", "link", "retry-after", "x-request-id",
 ]);
@@ -81,7 +79,11 @@ function sanitizeAuthInject(v: unknown): AuthInject | null {
   if (a.kind === "api_key_header") {
     if (typeof a.headerName !== "string" || a.headerName.length === 0 || a.headerName.length > 64) return null;
     const lower = a.headerName.toLowerCase();
-    if (!HEADER_NAME_RE.test(a.headerName) || FORBIDDEN_AUTH_HEADERS.has(lower) || lower.startsWith("x-umcp-") || lower.startsWith("cf-")) return null;
+    if (
+      !HEADER_NAME_RE.test(a.headerName) ||
+      (lower !== "authorization" && STRIP_HEADERS.has(lower)) ||
+      lower.startsWith("x-umcp-") || lower.startsWith("cf-") || lower.startsWith("x-forwarded-")
+    ) return null;
     if (a.headerPrefix !== undefined && (typeof a.headerPrefix !== "string" || a.headerPrefix.length > 64 || /[\r\n]/.test(a.headerPrefix))) return null;
     return { kind: "api_key_header", headerName: a.headerName, ...(a.headerPrefix !== undefined ? { headerPrefix: a.headerPrefix } : {}) };
   }
@@ -118,6 +120,52 @@ function sanitizeLinkHeader(value: string, queryParam: string): string | null {
     }
   });
   return matched && !failed ? rewritten : null;
+}
+
+function isTextLikeContentType(ct: string | null): boolean {
+  if (!ct) return true;
+  const mime = ct.split(";", 1)[0].trim().toLowerCase();
+  return (
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime.endsWith("+json") ||
+    mime === "application/xml" ||
+    mime.endsWith("+xml") ||
+    mime === "application/javascript" ||
+    mime === "application/x-www-form-urlencoded"
+  );
+}
+
+function scrubText(text: string, needles: string[]): string {
+  let out = text;
+  for (const n of needles) out = out.replaceAll(n, "[REDACTED]");
+  return out;
+}
+
+function createSecretScrubStream(needles: string[]): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  const keep = Math.max(0, needles[0].length - 1);
+  let tail = "";
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      const combined = scrubText(tail + decoder.decode(chunk, { stream: true }), needles);
+      if (keep === 0) {
+        if (combined) controller.enqueue(enc.encode(combined));
+        tail = "";
+        return;
+      }
+      if (combined.length > keep) {
+        controller.enqueue(enc.encode(combined.slice(0, combined.length - keep)));
+        tail = combined.slice(combined.length - keep);
+      } else {
+        tail = combined;
+      }
+    },
+    flush(controller) {
+      const finalText = scrubText(tail + decoder.decode(), needles);
+      if (finalText) controller.enqueue(enc.encode(finalText));
+    },
+  });
 }
 
 export class RelayLock extends DurableObject<Env> {
@@ -193,7 +241,10 @@ export class RelayLock extends DurableObject<Env> {
   }
 
   private async handleConfirm(request: Request): Promise<Response> {
-    if ((await this.loadState()).paired) return json({ error: "Already paired" }, 409);
+    const fastState = await this.loadState();
+    if (fastState.paired) return json({ error: "Already paired" }, 409);
+    if (!fastState.pending || Date.now() > fastState.pending.expiresAt) return json({ error: "No active pending pairing" }, 401);
+
     const bodyBytes = new Uint8Array(await request.arrayBuffer());
     return this.ctx.blockConcurrencyWhile(async () => {
       const state = await this.loadState();
@@ -245,7 +296,7 @@ export class RelayLock extends DurableObject<Env> {
     const injectHeaderLower = cfg.authInject.kind === "api_key_header" ? cfg.authInject.headerName.toLowerCase() : "";
     for (const [k, v] of request.headers.entries()) {
       const lower = k.toLowerCase();
-      if (STRIP_HEADERS.has(lower) || lower.startsWith("x-umcp-") || lower.startsWith("cf-") || lower === injectHeaderLower) continue;
+      if (STRIP_HEADERS.has(lower) || lower.startsWith("x-umcp-") || lower.startsWith("cf-") || lower.startsWith("x-forwarded-") || lower === injectHeaderLower) continue;
       headers.set(k, v);
     }
 
@@ -286,7 +337,14 @@ export class RelayLock extends DurableObject<Env> {
     const pctKey = encodeURIComponent(apiKey);
     const pctKeyLowerHex = pctKey.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
     const formEncodedKey = new URLSearchParams([["k", apiKey]]).toString().slice(2);
-    const secretNeedles = [...new Set([apiKey, pctKey, pctKeyLowerHex, formEncodedKey, basicB64, setupRaw, setupNorm].filter((s): s is string => Boolean(s)))];
+    const formEncodedKeyLowerHex = formEncodedKey.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    const jsonEscapedKey = JSON.stringify(apiKey).slice(1, -1);
+    const secretNeedles = [
+      ...new Set(
+        [apiKey, pctKey, pctKeyLowerHex, formEncodedKey, formEncodedKeyLowerHex, jsonEscapedKey, basicB64, setupRaw, setupNorm]
+          .filter((s): s is string => Boolean(s)),
+      ),
+    ].sort((a, b) => b.length - a.length);
 
     const resHeaders = new Headers();
     for (const [k, v] of upstream.headers.entries()) {
@@ -301,7 +359,11 @@ export class RelayLock extends DurableObject<Env> {
       if (secretNeedles.some((needle) => outVal.includes(needle))) continue;
       resHeaders.set(k, outVal);
     }
-    const resBody = method === "HEAD" || upstream.status === 204 || upstream.status === 205 ? null : upstream.body;
+
+    const rawBody = method === "HEAD" || upstream.status === 204 || upstream.status === 205 ? null : upstream.body;
+    const resBody = rawBody && isTextLikeContentType(upstream.headers.get("content-type"))
+      ? rawBody.pipeThrough(createSecretScrubStream(secretNeedles))
+      : rawBody;
     return new Response(resBody, { status: upstream.status, headers: resHeaders });
   }
 }
