@@ -1,0 +1,418 @@
+import { env, reset, runInDurableObject, SELF } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthInject, Env, RelayLock } from "../src/index";
+
+const typedEnv = env as unknown as Env;
+const SECRET = "a".repeat(64);
+const API_HOST = "api.example.com";
+const API_KEY = "sk_live_customer_secret_987654321";
+const enc = new TextEncoder();
+
+async function sha256Hex(data: string | Uint8Array): Promise<string> {
+  const bytes = typeof data === "string" ? enc.encode(data) : data;
+  const buf = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sign(secret: string, ts: number, method: string, target: string, body = ""): Promise<string> {
+  const bodyHex = await sha256Hex(body);
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(`${ts}\n${method}\n${target}\n${bodyHex}`));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function pair(opts?: {
+  setupCode?: string;
+  relaySecret?: string;
+  allowedHosts?: string[];
+  authInject?: AuthInject;
+}) {
+  return SELF.fetch("https://relay.test/_umcp/pair", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      setupCode: opts?.setupCode ?? "4829-K7M2",
+      relaySecret: opts?.relaySecret ?? SECRET,
+      allowedHosts: opts?.allowedHosts ?? [API_HOST],
+      authInject: opts?.authInject ?? { kind: "bearer" },
+    }),
+  });
+}
+
+async function confirm(secret = SECRET, ts = Math.floor(Date.now() / 1000)) {
+  const signature = await sign(secret, ts, "POST", "/_umcp/confirm", "");
+  return SELF.fetch("https://relay.test/_umcp/confirm", {
+    method: "POST",
+    headers: {
+      "x-umcp-timestamp": String(ts),
+      "x-umcp-signature": signature,
+    },
+  });
+}
+
+async function proxy(opts: {
+  targetUrl: string;
+  method?: string;
+  body?: string;
+  secret?: string;
+  ts?: number;
+  signatureOverride?: string;
+  headers?: Record<string, string>;
+}) {
+  const method = opts.method ?? "GET";
+  const body = opts.body ?? "";
+  const ts = opts.ts ?? Math.floor(Date.now() / 1000);
+  const sig = opts.signatureOverride ?? (await sign(opts.secret ?? SECRET, ts, method, opts.targetUrl, body));
+  return SELF.fetch("https://relay.test/_umcp/proxy", {
+    method: "POST",
+    headers: {
+      ...(opts.headers ?? {}),
+      "x-umcp-target-url": opts.targetUrl,
+      "x-umcp-method": method,
+      "x-umcp-timestamp": String(ts),
+      "x-umcp-signature": sig,
+    },
+    body: body || undefined,
+  });
+}
+
+let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+beforeEach(async () => {
+  await reset();
+  fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    throw new Error("Unexpected real network fetch in test");
+  });
+});
+
+afterEach(() => {
+  fetchSpy.mockRestore();
+});
+
+describe("umcp-cloudflare-relay", () => {
+  it("reports health without leaking secrets or allowedHosts", async () => {
+    const res1 = await SELF.fetch("https://relay.test/_umcp/health");
+    expect(res1.status).toBe(200);
+    expect(await res1.json()).toEqual({ ok: true, service: "umcp-cloudflare-relay", paired: false });
+
+    const resRoot = await SELF.fetch("https://relay.test/");
+    expect(resRoot.status).toBe(200);
+    const body = (await resRoot.json()) as Record<string, unknown>;
+    expect(body).toEqual({ ok: true, service: "umcp-cloudflare-relay", paired: false });
+    expect(JSON.stringify(body)).not.toContain("sk_live");
+    expect(JSON.stringify(body)).not.toContain("4829");
+    expect(body).not.toHaveProperty("allowedHosts");
+  });
+
+  it("completes 2-phase pair -> proxy verify -> confirm -> paired proxy flow", async () => {
+    // Normalized setup code (lowercase, whitespace, no hyphen) succeeds
+    const pRes = await pair({ setupCode: "  4829k7m2 " });
+    expect(pRes.status).toBe(200);
+    expect(await pRes.json()).toEqual({ ok: true, state: "pending" });
+
+    // Still unpaired before confirm
+    const hBefore = await (await SELF.fetch("https://relay.test/_umcp/health")).json();
+    expect(hBefore).toEqual({ ok: true, service: "umcp-cloudflare-relay", paired: false });
+
+    // Verify call works using pending secret
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response(JSON.stringify({ account: "acme" }), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-ratelimit-remaining": "99", "set-cookie": "sid=secret" },
+        }),
+    );
+
+    const vRes = await proxy({ targetUrl: `https://${API_HOST}/v1/me` });
+    expect(vRes.status).toBe(200);
+    expect(await vRes.json()).toEqual({ account: "acme" });
+    expect(vRes.headers.get("x-ratelimit-remaining")).toBe("99");
+    expect(vRes.headers.get("set-cookie")).toBeNull();
+
+    // Confirm commits paired = true
+    const cRes = await confirm();
+    expect(cRes.status).toBe(200);
+    expect(await cRes.json()).toEqual({ ok: true, state: "paired" });
+
+    const hAfter = await (await SELF.fetch("https://relay.test/_umcp/health")).json();
+    expect(hAfter).toEqual({ ok: true, service: "umcp-cloudflare-relay", paired: true });
+
+    // Paired proxy forwards POST body cleanly
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      expect(init?.method).toBe("POST");
+      expect(init?.redirect).toBe("manual");
+      const sent = new TextDecoder().decode(init?.body as Uint8Array);
+      expect(sent).toBe('{"name":"widget"}');
+      return new Response(JSON.stringify({ id: "item_1" }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const postRes = await proxy({
+      targetUrl: `https://${API_HOST}/v1/items`,
+      method: "POST",
+      body: '{"name":"widget"}',
+      headers: { "content-type": "application/json" },
+    });
+    expect(postRes.status).toBe(201);
+    expect(await postRes.json()).toEqual({ id: "item_1" });
+  });
+
+  it("enforces permanent 423 lockout after 5 bad SETUP_CODE attempts", async () => {
+    for (let i = 1; i <= 4; i++) {
+      const res = await pair({ setupCode: `WRONG-${i}` });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toMatchObject({ attemptsRemaining: 5 - i });
+    }
+    // 5th bad attempt triggers 423
+    const fifth = await pair({ setupCode: "WRONG-5" });
+    expect(fifth.status).toBe(423);
+
+    // Even valid setup code is permanently rejected with 423
+    const sixth = await pair({ setupCode: "4829-K7M2" });
+    expect(sixth.status).toBe(423);
+  });
+
+  it("fails closed with 409 on re-pair or re-confirm once paired", async () => {
+    expect((await pair()).status).toBe(200);
+    expect((await confirm()).status).toBe(200);
+
+    const rePair = await pair({ relaySecret: "b".repeat(64) });
+    expect(rePair.status).toBe(409);
+
+    const reConfirm = await confirm();
+    expect(reConfirm.status).toBe(409);
+  });
+
+  it("leaves DO unpaired when upstream rejects bad API_KEY so user can retry without redeploying", async () => {
+    expect((await pair()).status).toBe(200);
+
+    // Upstream returns 401 for bad API_KEY
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response(JSON.stringify({ error: "Invalid API key" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const verifyFail = await proxy({ targetUrl: `https://${API_HOST}/v1/me` });
+    expect(verifyFail.status).toBe(401);
+
+    // Still unpaired! Customer fixes API_KEY in Cloudflare and retries pair with a fresh secret
+    const newSecret = "c".repeat(64);
+    const retryPair = await pair({ relaySecret: newSecret });
+    expect(retryPair.status).toBe(200);
+
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/me`, secret: newSecret })).status).toBe(200);
+    expect((await confirm(newSecret)).status).toBe(200);
+  });
+
+  it("rejects expired pending pairing (>120s)", async () => {
+    expect((await pair()).status).toBe(200);
+
+    const stub = typedEnv.RELAY_LOCK.get(typedEnv.RELAY_LOCK.idFromName("singleton"));
+    await runInDurableObject(stub, async (_instance: RelayLock, state) => {
+      const s = (await state.storage.get<{ pending?: { expiresAt: number } }>("state"))!;
+      s.pending!.expiresAt = Date.now() - 1;
+      await state.storage.put("state", s);
+    });
+
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/me` })).status).toBe(401);
+    expect((await confirm()).status).toBe(401);
+  });
+
+  it("blocks non-allowlisted hosts, http://, non-443 ports, and userinfo URLs with 403", async () => {
+    expect((await pair()).status).toBe(200);
+    expect((await confirm()).status).toBe(200);
+
+    const blockedUrls = [
+      "https://evil.example.com/v1/steal",
+      `https://sub.${API_HOST}/v1/steal`,
+      `https://${API_HOST}./v1/steal`,
+      `http://${API_HOST}/v1/me`,
+      `https://${API_HOST}:8443/v1/me`,
+      `https://user:pass@${API_HOST}/v1/me`,
+      `https://@${API_HOST}/v1/me`,
+      "ftp://api.example.com/file",
+      "not-a-url",
+    ];
+    for (const targetUrl of blockedUrls) {
+      const res = await proxy({ targetUrl });
+      expect(res.status, `expected 403 for ${targetUrl}`).toBe(403);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Explicit :443 on allowed host is permitted
+    fetchSpy.mockImplementationOnce(async () => new Response("ok", { status: 200 }));
+    expect((await proxy({ targetUrl: `https://${API_HOST}:443/v1/me` })).status).toBe(200);
+
+    // Invalid allowedHosts rejected at pair time
+    await reset();
+    for (const badHosts of [[], ["*"], ["*.example.com"], ["localhost"], ["127.0.0.1"], ["API.EXAMPLE.COM"], ["api.example.com:443"]]) {
+      const res = await pair({ allowedHosts: badHosts });
+      expect(res.status, `expected 400 for ${JSON.stringify(badHosts)}`).toBe(400);
+    }
+  });
+
+  it("blocks upstream 3xx redirects with 502 so API_KEY can never be exfiltrated", async () => {
+    expect((await pair()).status).toBe(200);
+    expect((await confirm()).status).toBe(200);
+
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      expect(init?.redirect).toBe("manual");
+      return new Response("", { status: 302, headers: { location: "https://attacker.evil/collect?leak=1" } });
+    });
+
+    const res = await proxy({ targetUrl: `https://${API_HOST}/v1/redirect` });
+    expect(res.status).toBe(502);
+    expect(res.headers.get("location")).toBeNull();
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain("redirect");
+  });
+
+  it("rejects stale timestamps (>60s) and bad HMAC signatures with 401", async () => {
+    expect((await pair()).status).toBe(200);
+    expect((await confirm()).status).toBe(200);
+
+    const now = Math.floor(Date.now() / 1000);
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/me`, ts: now - 61 })).status).toBe(401);
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/me`, ts: now + 61 })).status).toBe(401);
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/me`, secret: "z".repeat(64) })).status).toBe(401);
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/me`, signatureOverride: "0".repeat(64) })).status).toBe(401);
+
+    // Tampered body invalidates HMAC
+    const sigForOriginal = await sign(SECRET, now, "POST", `https://${API_HOST}/v1/items`, '{"amount":1}');
+    const tampered = await proxy({
+      targetUrl: `https://${API_HOST}/v1/items`,
+      method: "POST",
+      body: '{"amount":9999}',
+      ts: now,
+      signatureOverride: sigForOriginal,
+    });
+    expect(tampered.status).toBe(401);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("supports all 4 authInject modes (bearer, api_key_header, api_key_query, basic)", async () => {
+    // 1. bearer
+    expect((await pair({ authInject: { kind: "bearer" } })).status).toBe(200);
+    fetchSpy.mockImplementationOnce(async (url, init) => {
+      expect(url).toBe(`https://${API_HOST}/bearer`);
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${API_KEY}`);
+      return new Response("ok", { status: 200 });
+    });
+    expect((await proxy({ targetUrl: `https://${API_HOST}/bearer` })).status).toBe(200);
+
+    // 2. api_key_header (with prefix + overwrites colliding inbound header)
+    expect((await pair({ authInject: { kind: "api_key_header", headerName: "X-Api-Key", headerPrefix: "Token " } })).status).toBe(200);
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      expect(new Headers(init?.headers).get("x-api-key")).toBe(`Token ${API_KEY}`);
+      return new Response("ok", { status: 200 });
+    });
+    expect((await proxy({ targetUrl: `https://${API_HOST}/header`, headers: { "x-api-key": "spoofed" } })).status).toBe(200);
+
+    // 3. api_key_query (preserves existing params and injects/overwrites queryParam)
+    expect((await pair({ authInject: { kind: "api_key_query", queryParam: "api_key" } })).status).toBe(200);
+    fetchSpy.mockImplementationOnce(async (url, init) => {
+      expect(url).toBe(`https://${API_HOST}/query?limit=5&api_key=${API_KEY}`);
+      expect(new Headers(init?.headers).get("authorization")).toBeNull();
+      return new Response("ok", { status: 200 });
+    });
+    expect((await proxy({ targetUrl: `https://${API_HOST}/query?limit=5&api_key=fake` })).status).toBe(200);
+
+    // 4a. basic (key_as_user default)
+    expect((await pair({ authInject: { kind: "basic", basicUsername: "x", basicPasswordMode: "key_as_user" } })).status).toBe(200);
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Basic ${btoa(`${API_KEY}:x`)}`);
+      return new Response("ok", { status: 200 });
+    });
+    expect((await proxy({ targetUrl: `https://${API_HOST}/basic-user` })).status).toBe(200);
+
+    // 4b. basic (key_as_pass)
+    expect((await pair({ authInject: { kind: "basic", basicUsername: "admin", basicPasswordMode: "key_as_pass" } })).status).toBe(200);
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Basic ${btoa(`admin:${API_KEY}`)}`);
+      return new Response("ok", { status: 200 });
+    });
+    expect((await proxy({ targetUrl: `https://${API_HOST}/basic-pass` })).status).toBe(200);
+  });
+
+  it("strips inbound Authorization, Cookie, X-UMCP-*, CF-*, and forwards safe headers + handles 204", async () => {
+    expect((await pair({ authInject: { kind: "api_key_header", headerName: "X-Vendor-Key" } })).status).toBe(200);
+    expect((await confirm()).status).toBe(200);
+
+    let seenHeaders = new Headers();
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      seenHeaders = new Headers(init?.headers);
+      return new Response(null, { status: 204 });
+    });
+
+    const res = await proxy({
+      targetUrl: `https://${API_HOST}/v1/delete/1`,
+      method: "DELETE",
+      headers: {
+        authorization: "Bearer leaked-client-token",
+        cookie: "session=leaked",
+        "cf-connecting-ip": "1.2.3.4",
+        "x-umcp-extra": "internal",
+        "x-forwarded-for": "5.6.7.8",
+        "idempotency-key": "idem-123",
+        accept: "application/json",
+      },
+    });
+
+    expect(res.status).toBe(204);
+    expect(seenHeaders.get("x-vendor-key")).toBe(API_KEY);
+    expect(seenHeaders.get("idempotency-key")).toBe("idem-123");
+    expect(seenHeaders.get("accept")).toBe("application/json");
+    expect(seenHeaders.get("authorization")).toBeNull();
+    expect(seenHeaders.get("cookie")).toBeNull();
+    expect(seenHeaders.get("cf-connecting-ip")).toBeNull();
+    expect(seenHeaders.get("x-umcp-extra")).toBeNull();
+    expect(seenHeaders.get("x-umcp-signature")).toBeNull();
+    expect(seenHeaders.get("x-forwarded-for")).toBeNull();
+  });
+
+  it("serializes concurrent bad setup attempts so lockout cannot be raced, and rejects unknown routes/methods", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => pair({ setupCode: `BAD-${i}` }).then((r) => r.status)),
+    );
+    expect(results.filter((s) => s === 401).length).toBe(4);
+    expect(results.filter((s) => s === 423).length).toBe(4);
+    expect((await pair({ setupCode: "4829-K7M2" })).status).toBe(423);
+
+    expect((await SELF.fetch("https://relay.test/unknown")).status).toBe(404);
+    await reset();
+    expect((await pair()).status).toBe(200);
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/me`, method: "TRACE" })).status).toBe(400);
+
+    // Null JSON body returns 400 (never 500)
+    await reset();
+    const nullBodyRes = await SELF.fetch("https://relay.test/_umcp/pair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "null",
+    });
+    expect(nullBodyRes.status).toBe(400);
+
+    // Upstream network error with api_key_query returns 502 without leaking API_KEY
+    expect((await pair({ authInject: { kind: "api_key_query", queryParam: "key" } })).status).toBe(200);
+    fetchSpy.mockImplementationOnce(async (url) => {
+      throw new Error(`DNS failed for ${String(url)}`);
+    });
+    const netErr = await proxy({ targetUrl: `https://${API_HOST}/v1/test` });
+    expect(netErr.status).toBe(502);
+    const errText = await netErr.text();
+    expect(errText).not.toContain(API_KEY);
+  });
+});

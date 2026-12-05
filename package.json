@@ -1,0 +1,31 @@
+{
+  "name": "umcp-cloudflare-relay",
+  "version": "1.0.0",
+  "description": "Zero-custody Cloudflare Worker relay for Universal MCP — keeps your API keys strictly inside your own Cloudflare account.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "cloudflare": {
+    "bindings": {
+      "API_KEY": {
+        "description": "Your software's API key (stored encrypted in your Cloudflare account; Universal MCP never sees it)"
+      },
+      "SETUP_CODE": {
+        "description": "One-time setup code shown in Universal MCP (e.g., 4829-K7M2)"
+      }
+    }
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.5.1",
+    "@cloudflare/workers-types": "5.20261104.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "wrangler": "4.157.0"
+  }
+}
