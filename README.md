@@ -24,6 +24,8 @@ Universal MCP  ──(HMAC-SHA256 signed, zero API key)──▶  Your Cloudflar
 
 ## Security Guarantees
 
+Full Universal MCP security architecture & privacy policy: **[https://universalmcp.app/security](https://universalmcp.app/security)** · **[https://universalmcp.app/privacy](https://universalmcp.app/privacy)**.
+
 All logic lives in one auditable TypeScript file ([`src/index.ts`](src/index.ts)):
 
 - **Zero API-key custody:** `API_KEY` is stored as an encrypted Cloudflare Worker secret in *your* account and is never returned or echoed by any endpoint.
