@@ -30,16 +30,17 @@ const PENDING_TTL_MS = 120_000;
 const MAX_SKEW_SEC = 60;
 const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-const IPV4_RE = /^\d+(?:\.\d+){3}$/;
+const TLD_RE = /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/;
+const FORBIDDEN_HOST_SUFFIXES = [".local", ".internal", ".localhost", ".localdomain", ".home.arpa"];
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 const QUERY_PARAM_RE = /^[A-Za-z0-9_.-]+$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const STRIP_HEADERS = new Set([
-  "host", "cookie", "authorization", "connection", "keep-alive", "proxy-authorization",
+  "host", "cookie", "authorization", "cdn-loop", "connection", "keep-alive", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade", "content-length", "forwarded",
   "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "true-client-ip",
 ]);
-const FORBIDDEN_AUTH_HEADERS = new Set(["host", "cookie", "content-length", "transfer-encoding", "connection"]);
+const FORBIDDEN_AUTH_HEADERS = new Set(["host", "cookie", "cdn-loop", "content-length", "transfer-encoding", "connection"]);
 const FORWARD_RES_HEADERS = new Set([
   "content-type", "cache-control", "etag", "link", "retry-after", "x-request-id",
 ]);
@@ -50,15 +51,10 @@ const json = (data: unknown, status = 200) =>
 const normCode = (s: string) => s.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
 const toHex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-function safeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  let diff = 0;
-  for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-async function sha256(data: BufferSource): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+function fromHex(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
 }
 
 async function verifyHmac(secret: string, req: Request, method: string, target: string, body: Uint8Array): Promise<boolean> {
@@ -66,15 +62,16 @@ async function verifyHmac(secret: string, req: Request, method: string, target: 
   const sig = req.headers.get("x-umcp-signature") ?? "";
   if (!/^\d{1,12}$/.test(tsRaw) || !HEX64_RE.test(sig)) return false;
   if (Math.abs(Math.floor(Date.now() / 1000) - Number(tsRaw)) > MAX_SKEW_SEC) return false;
-  const bodyHex = toHex((await sha256(body)).buffer as ArrayBuffer);
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const expected = toHex(await crypto.subtle.sign("HMAC", key, enc.encode(`${tsRaw}\n${method}\n${target}\n${bodyHex}`)));
-  return safeEqual(enc.encode(expected), enc.encode(sig));
+  const bodyHex = toHex(await crypto.subtle.digest("SHA-256", body));
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  return crypto.subtle.verify("HMAC", key, fromHex(sig), enc.encode(`${tsRaw}\n${method}\n${target}\n${bodyHex}`));
 }
 
 function validateHost(h: unknown): h is string {
-  return typeof h === "string" && h.length <= 253 && HOST_RE.test(h) && !IPV4_RE.test(h) &&
-    !h.endsWith(".local") && !h.endsWith(".internal");
+  if (typeof h !== "string" || h.length > 253 || !HOST_RE.test(h)) return false;
+  if (FORBIDDEN_HOST_SUFFIXES.some((s) => h.endsWith(s))) return false;
+  const tld = h.slice(h.lastIndexOf(".") + 1);
+  return TLD_RE.test(tld);
 }
 
 function sanitizeAuthInject(v: unknown): AuthInject | null {
@@ -103,6 +100,26 @@ function sanitizeAuthInject(v: unknown): AuthInject | null {
   return null;
 }
 
+function sanitizeLinkHeader(value: string, queryParam: string): string | null {
+  let matched = false;
+  let failed = false;
+  const targetLower = queryParam.toLowerCase();
+  const rewritten = value.replace(/<([^<>]+)>/g, (_full, rawUrl: string) => {
+    matched = true;
+    try {
+      const u = new URL(rawUrl);
+      for (const key of [...u.searchParams.keys()]) {
+        if (key === queryParam || key.toLowerCase() === targetLower) u.searchParams.delete(key);
+      }
+      return `<${u.toString()}>`;
+    } catch {
+      failed = true;
+      return "";
+    }
+  });
+  return matched && !failed ? rewritten : null;
+}
+
 export class RelayLock extends DurableObject<Env> {
   private async loadState(): Promise<RelayState> {
     return (await this.ctx.storage.get<RelayState>("state")) ?? { paired: false, failedAttempts: 0 };
@@ -126,6 +143,10 @@ export class RelayLock extends DurableObject<Env> {
     if (!apiKey || expectedCode.length < 6) {
       return json({ error: "Relay secrets API_KEY and SETUP_CODE are required" }, 503);
     }
+    const fastState = await this.loadState();
+    if (fastState.paired) return json({ error: "Already paired" }, 409);
+    if (fastState.failedAttempts >= MAX_ATTEMPTS) return json({ error: "Locked after too many failed attempts" }, 423);
+
     let parsed: unknown;
     try {
       parsed = await request.json();
@@ -143,8 +164,11 @@ export class RelayLock extends DurableObject<Env> {
       if (state.failedAttempts >= MAX_ATTEMPTS) return json({ error: "Locked after too many failed attempts" }, 423);
 
       const providedCode = typeof body.setupCode === "string" ? normCode(body.setupCode) : "";
-      const match = safeEqual(await sha256(enc.encode(expectedCode)), await sha256(enc.encode(providedCode)));
-      if (!match) {
+      const [expectedHash, providedHash] = await Promise.all([
+        crypto.subtle.digest("SHA-256", enc.encode(expectedCode)),
+        crypto.subtle.digest("SHA-256", enc.encode(providedCode)),
+      ]);
+      if (!crypto.subtle.timingSafeEqual(expectedHash, providedHash)) {
         state.failedAttempts += 1;
         await this.ctx.storage.put("state", state);
         if (state.failedAttempts >= MAX_ATTEMPTS) return json({ error: "Locked after too many failed attempts" }, 423);
@@ -169,6 +193,7 @@ export class RelayLock extends DurableObject<Env> {
   }
 
   private async handleConfirm(request: Request): Promise<Response> {
+    if ((await this.loadState()).paired) return json({ error: "Already paired" }, 409);
     const bodyBytes = new Uint8Array(await request.arrayBuffer());
     return this.ctx.blockConcurrencyWhile(async () => {
       const state = await this.loadState();
@@ -201,7 +226,7 @@ export class RelayLock extends DurableObject<Env> {
       return json({ error: "Invalid or expired signature" }, 401);
     }
 
-    if (targetUrl !== targetUrl.trim() || !targetUrl.toLowerCase().startsWith("https://")) {
+    if (targetUrl !== targetUrl.trim() || !/^https:\/\/(?![/\\])/i.test(targetUrl)) {
       return json({ error: "Target URL blocked by host allowlist" }, 403);
     }
     let url: URL;
@@ -210,9 +235,9 @@ export class RelayLock extends DurableObject<Env> {
     } catch {
       return json({ error: "Invalid target URL" }, 403);
     }
-    const authority = targetUrl.slice(8).split(/[/?#\\]/, 1)[0];
+    const authority = targetUrl.slice(8).split(/[/?#]/, 1)[0];
     if (url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== "" ||
-        authority.includes("@") || !cfg.allowedHosts.includes(url.hostname.toLowerCase())) {
+        /[\\@]/.test(authority) || !cfg.allowedHosts.includes(url.hostname.toLowerCase())) {
       return json({ error: "Target URL blocked by host allowlist" }, 403);
     }
 
@@ -224,6 +249,7 @@ export class RelayLock extends DurableObject<Env> {
       headers.set(k, v);
     }
 
+    let basicB64: string | undefined;
     if (cfg.authInject.kind === "bearer") {
       headers.set("Authorization", `Bearer ${apiKey}`);
     } else if (cfg.authInject.kind === "api_key_header") {
@@ -234,7 +260,8 @@ export class RelayLock extends DurableObject<Env> {
       const raw = cfg.authInject.basicPasswordMode === "key_as_pass"
         ? `${cfg.authInject.basicUsername ?? ""}:${apiKey}`
         : `${apiKey}:${cfg.authInject.basicUsername ?? ""}`;
-      headers.set("Authorization", `Basic ${btoa(raw)}`);
+      basicB64 = btoa(raw);
+      headers.set("Authorization", `Basic ${basicB64}`);
     }
 
     let upstream: Response;
@@ -254,12 +281,25 @@ export class RelayLock extends DurableObject<Env> {
       return json({ error: "Upstream redirect blocked" }, 502);
     }
 
+    const setupRaw = (this.env.SETUP_CODE ?? "").trim();
+    const setupNorm = normCode(setupRaw);
+    const pctKey = encodeURIComponent(apiKey);
+    const pctKeyLowerHex = pctKey.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    const formEncodedKey = new URLSearchParams([["k", apiKey]]).toString().slice(2);
+    const secretNeedles = [...new Set([apiKey, pctKey, pctKeyLowerHex, formEncodedKey, basicB64, setupRaw, setupNorm].filter((s): s is string => Boolean(s)))];
+
     const resHeaders = new Headers();
     for (const [k, v] of upstream.headers.entries()) {
       const lower = k.toLowerCase();
-      if (FORWARD_RES_HEADERS.has(lower) || lower.startsWith("x-ratelimit-") || lower.startsWith("ratelimit-")) {
-        resHeaders.set(k, v);
+      if (!FORWARD_RES_HEADERS.has(lower) && !lower.startsWith("x-ratelimit-") && !lower.startsWith("ratelimit-")) continue;
+      let outVal = v;
+      if (lower === "link" && cfg.authInject.kind === "api_key_query") {
+        const cleaned = sanitizeLinkHeader(v, cfg.authInject.queryParam);
+        if (!cleaned) continue;
+        outVal = cleaned;
       }
+      if (secretNeedles.some((needle) => outVal.includes(needle))) continue;
+      resHeaders.set(k, outVal);
     }
     const resBody = method === "HEAD" || upstream.status === 204 || upstream.status === 205 ? null : upstream.body;
     return new Response(resBody, { status: upstream.status, headers: resHeaders });

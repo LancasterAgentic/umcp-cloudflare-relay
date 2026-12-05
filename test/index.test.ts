@@ -181,6 +181,13 @@ describe("umcp-cloudflare-relay", () => {
     const rePair = await pair({ relaySecret: "b".repeat(64) });
     expect(rePair.status).toBe(409);
 
+    // Even malformed JSON fast-paths 409 once paired (zero body parsing / DO stall)
+    const fastReject = await SELF.fetch("https://relay.test/_umcp/pair", {
+      method: "POST",
+      body: "{not-json",
+    });
+    expect(fastReject.status).toBe(409);
+
     const reConfirm = await confirm();
     expect(reConfirm.status).toBe(409);
   });
@@ -243,6 +250,9 @@ describe("umcp-cloudflare-relay", () => {
       `https://${API_HOST}:8443/v1/me`,
       `https://user:pass@${API_HOST}/v1/me`,
       `https://@${API_HOST}/v1/me`,
+      `https:///${API_HOST}/v1/me`,
+      `https://\\${API_HOST}/v1/me`,
+      `https://${API_HOST}\\@evil.com/v1/me`,
       "ftp://api.example.com/file",
       "not-a-url",
     ];
@@ -256,12 +266,29 @@ describe("umcp-cloudflare-relay", () => {
     fetchSpy.mockImplementationOnce(async () => new Response("ok", { status: 200 }));
     expect((await proxy({ targetUrl: `https://${API_HOST}:443/v1/me` })).status).toBe(200);
 
-    // Invalid allowedHosts rejected at pair time
+    // Invalid allowedHosts rejected at pair time (including *.localhost and alternate IPv4 forms)
     await reset();
-    for (const badHosts of [[], ["*"], ["*.example.com"], ["localhost"], ["127.0.0.1"], ["API.EXAMPLE.COM"], ["api.example.com:443"]]) {
+    for (const badHosts of [
+      [],
+      ["*"],
+      ["*.example.com"],
+      ["localhost"],
+      ["api.localhost"],
+      ["host.localdomain"],
+      ["router.home.arpa"],
+      ["127.0.0.1"],
+      ["127.1"],
+      ["0x7f.0.0.1"],
+      ["0xa9.0xfe.0xa9.0xfe"],
+      ["0177.0.0.1"],
+      ["API.EXAMPLE.COM"],
+      ["api.example.com:443"],
+    ]) {
       const res = await pair({ allowedHosts: badHosts });
       expect(res.status, `expected 400 for ${JSON.stringify(badHosts)}`).toBe(400);
     }
+    // Valid punycode TLD is allowed
+    expect((await pair({ allowedHosts: ["api.example.xn--p1ai"] })).status).toBe(200);
   });
 
   it("blocks upstream 3xx redirects with 502 so API_KEY can never be exfiltrated", async () => {
@@ -363,6 +390,7 @@ describe("umcp-cloudflare-relay", () => {
       headers: {
         authorization: "Bearer leaked-client-token",
         cookie: "session=leaked",
+        "cdn-loop": "cloudflare; loops=1",
         "cf-connecting-ip": "1.2.3.4",
         "x-umcp-extra": "internal",
         "x-forwarded-for": "5.6.7.8",
@@ -377,10 +405,75 @@ describe("umcp-cloudflare-relay", () => {
     expect(seenHeaders.get("accept")).toBe("application/json");
     expect(seenHeaders.get("authorization")).toBeNull();
     expect(seenHeaders.get("cookie")).toBeNull();
+    expect(seenHeaders.get("cdn-loop")).toBeNull();
     expect(seenHeaders.get("cf-connecting-ip")).toBeNull();
     expect(seenHeaders.get("x-umcp-extra")).toBeNull();
     expect(seenHeaders.get("x-umcp-signature")).toBeNull();
     expect(seenHeaders.get("x-forwarded-for")).toBeNull();
+  });
+
+  it("strips api_key_query from forwarded Link headers and blocks secret leakage in any response header", async () => {
+    expect((await pair({ authInject: { kind: "api_key_query", queryParam: "api_key" } })).status).toBe(200);
+
+    // 1. Valid Link pagination header strips api_key while preserving pagination params
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response("[]", {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            link: `<https://${API_HOST}/v1/items?api_key=${API_KEY}&page=2>; rel="next", <https://${API_HOST}/v1/items?page=10&API_KEY=${API_KEY}>; rel="last"`,
+            "x-request-id": `req-${API_KEY}`,
+            etag: `"enc-${encodeURIComponent(API_KEY)}"`,
+            "cache-control": "private, setup=4829K7M2",
+            "x-ratelimit-remaining": "42",
+          },
+        }),
+    );
+
+    const res1 = await proxy({ targetUrl: `https://${API_HOST}/v1/items` });
+    expect(res1.status).toBe(200);
+    const link1 = res1.headers.get("link");
+    expect(link1).toBe(`<https://${API_HOST}/v1/items?page=2>; rel="next", <https://${API_HOST}/v1/items?page=10>; rel="last"`);
+    expect(link1).not.toContain(API_KEY);
+    // Secret-bearing headers omitted; clean headers preserved
+    expect(res1.headers.get("x-request-id")).toBeNull();
+    expect(res1.headers.get("etag")).toBeNull();
+    expect(res1.headers.get("cache-control")).toBeNull();
+    expect(res1.headers.get("x-ratelimit-remaining")).toBe("42");
+
+    // 2. Unparseable Link or Link leaking key in path is dropped completely
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response("[]", {
+          status: 200,
+          headers: { link: `<not-a-valid-url?api_key=${API_KEY}>; rel="next"` },
+        }),
+    );
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/items` })).headers.get("link")).toBeNull();
+
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response("[]", {
+          status: 200,
+          headers: { link: `<https://${API_HOST}/v1/${API_KEY}/page/2>; rel="next"` },
+        }),
+    );
+    expect((await proxy({ targetUrl: `https://${API_HOST}/v1/items` })).headers.get("link")).toBeNull();
+
+    // 3. Basic auth base64 credential echoed in a response header is also omitted
+    expect((await pair({ authInject: { kind: "basic", basicUsername: "admin", basicPasswordMode: "key_as_pass" } })).status).toBe(200);
+    const b64 = btoa(`admin:${API_KEY}`);
+    fetchSpy.mockImplementationOnce(
+      async () =>
+        new Response("ok", {
+          status: 200,
+          headers: { "x-request-id": `auth-${b64}`, "content-type": "text/plain" },
+        }),
+    );
+    const resBasic = await proxy({ targetUrl: `https://${API_HOST}/v1/check` });
+    expect(resBasic.headers.get("x-request-id")).toBeNull();
+    expect(resBasic.headers.get("content-type")).toBe("text/plain");
   });
 
   it("serializes concurrent bad setup attempts so lockout cannot be raced, and rejects unknown routes/methods", async () => {
