@@ -1,10 +1,13 @@
 # Universal MCP — Zero-Custody Cloudflare Relay
 
+[![Connect with Universal MCP](https://universalmcp.app/badge/universal-mcp.svg)](https://universalmcp.app/connect/universal-mcp)
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LancasterAgentic/umcp-cloudflare-relay)
 
 Keep your software API keys **100% inside your own Cloudflare account** while connecting any API to [Universal MCP](https://universalmcp.app). Universal MCP never receives, stores, or logs your API key — it signs requests with a paired HMAC secret and your Worker injects `API_KEY` locally before calling your software's API.
 
 Works on the **Cloudflare Workers Free plan** using a single SQLite-backed Durable Object (`RelayLock`) with zero external databases or manual resource IDs.
+
+- **MCP Documentation & Client Setup Guides:** [https://universalmcp.app/docs/mcp](https://universalmcp.app/docs/mcp)
 
 ## How It Works
 
